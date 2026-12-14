@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -32,6 +33,7 @@ public class HttpRequestAttempt<T> {
     private final Telemetry telemetry;
     private Long requestStarted;
     private Map<Attribute, String> telemetryAttributes;
+    private final AtomicBoolean terminalMetricsRecorded = new AtomicBoolean();
 
     // Intended for only testing the OpenFGA SDK itself.
     private final boolean enableDebugLogging = "enable".equals(System.getProperty("HttpRequestAttempt.debug-logging"));
@@ -136,6 +138,7 @@ public class HttpRequestAttempt<T> {
             return delayedRetry(retryDelay, retryNumber + 1, throwable);
         } else {
             // Max retries exceeded, fail with the network error
+            recordTerminalMetrics(null);
             return CompletableFuture.failedFuture(new ApiException(throwable));
         }
     }
@@ -196,41 +199,49 @@ public class HttpRequestAttempt<T> {
                 }
             }
 
+            recordTerminalMetrics(response);
             return CompletableFuture.failedFuture(error);
         }
-
-        addTelemetryAttributes(Attributes.fromHttpResponse(response, this.configuration.getCredentials()));
 
         if (retryNumber > 0) {
             addTelemetryAttribute(Attributes.HTTP_REQUEST_RESEND_COUNT, String.valueOf(retryNumber));
         }
 
-        if (response.headers()
-                .firstValue(FgaConstants.QUERY_DURATION_HEADER_NAME)
-                .isPresent()) {
-            String queryDuration = response.headers()
-                    .firstValue(FgaConstants.QUERY_DURATION_HEADER_NAME)
-                    .orElse(null);
-
-            if (!isNullOrWhitespace(queryDuration)) {
-                try {
-                    double queryDurationDouble = Double.parseDouble(queryDuration);
-                    telemetry.metrics().queryDuration(queryDurationDouble, this.getTelemetryAttributes());
-                } catch (NumberFormatException e) {
-                    // Ignore malformed fga-query-duration-ms header values to prevent exceptions
-                    // on otherwise valid responses. The telemetry metric will simply not be recorded.
-                }
-            }
-        }
-
-        Double requestDuration = (double) (System.currentTimeMillis() - requestStarted);
-
-        telemetry.metrics().requestDuration(requestDuration, this.getTelemetryAttributes());
+        recordTerminalMetrics(response);
         telemetry.metrics().requestCount(1L, this.getTelemetryAttributes());
 
         return deserializeResponse(response)
                 .thenApply(modeledResponse -> new ApiResponse<>(
                         response.statusCode(), response.headers().map(), response.body(), modeledResponse));
+    }
+
+    /**
+     * Records metrics once, when this logical request reaches a terminal outcome.
+     * Retries must not create duplicate duration samples; a terminal HTTP response
+     * still contributes its query duration, including when that response is an error.
+     */
+    private void recordTerminalMetrics(HttpResponse<String> response) {
+        if (!terminalMetricsRecorded.compareAndSet(false, true)) {
+            return;
+        }
+
+        if (response != null) {
+            addTelemetryAttributes(Attributes.fromHttpResponse(response, this.configuration.getCredentials()));
+
+            String queryDuration = response.headers()
+                    .firstValue(FgaConstants.QUERY_DURATION_HEADER_NAME)
+                    .orElse(null);
+            if (!isNullOrWhitespace(queryDuration)) {
+                try {
+                    telemetry.metrics().queryDuration(Double.parseDouble(queryDuration), this.getTelemetryAttributes());
+                } catch (NumberFormatException e) {
+                    // Ignore malformed values so telemetry cannot break an otherwise valid response.
+                }
+            }
+        }
+
+        double requestDuration = (double) (System.currentTimeMillis() - requestStarted);
+        telemetry.metrics().requestDuration(requestDuration, this.getTelemetryAttributes());
     }
 
     private CompletableFuture<T> deserializeResponse(HttpResponse<String> response) {
